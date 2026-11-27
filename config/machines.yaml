@@ -21,6 +21,7 @@ defaults:
     tags: [default]            # which use-cases to run
     min_tg_tok_s: 3            # skip use-cases if llama-bench tg128 is slower than this
     ctx: 32768                 # context of the single-slot server used for use-cases
+    max_tokens_cap: null       # optional upper bound on each use-case's max_tokens (slow machines)
 
 machines:
   # --- CPU only -----------------------------------------------------------
@@ -28,6 +29,7 @@ machines:
     size: Standard_D2s_v5
     concurrency: [1]
     tags: [smoke]
+    usecases: {max_tokens_cap: 2048}   # the 0.5B smoke model rambles; keep the flow check short
 
   cpu-d8s-v5:                  # 8 vCPU Intel, 32 GB
     size: Standard_D8s_v5

@@ -64,11 +64,14 @@ def extract_files(text):
     return found
 
 
-def run_usecase(base_url, uc, out_dir, timeout=1800):
-    """Send the prompt once (temperature 0, streaming) and write response/reasoning/result/extracted."""
+def run_usecase(base_url, uc, out_dir, timeout=1800, extra=None, max_tokens_cap=None):
+    """Send the prompt once (temperature 0, streaming) and write response/reasoning/result/extracted.
+    extra: per-model request fields (models.yaml `usecase_request`, e.g. reasoning settings).
+    max_tokens_cap: per-machine upper bound on the use-case's max_tokens (slow CPUs)."""
     out_dir.mkdir(parents=True, exist_ok=True)
-    r = one_request(base_url.rstrip("/") + "/v1/chat/completions", "model", uc["max_tokens"],
-                    timeout, prompt=uc["prompt"], collect=True)
+    max_tokens = min(uc["max_tokens"], max_tokens_cap) if max_tokens_cap else uc["max_tokens"]
+    r = one_request(base_url.rstrip("/") + "/v1/chat/completions", "model", max_tokens,
+                    timeout, prompt=uc["prompt"], collect=True, extra=extra)
     (out_dir / "response.md").write_text(r.pop("content"))
     reasoning = r.pop("reasoning")
     if reasoning.strip():
@@ -77,7 +80,7 @@ def run_usecase(base_url, uc, out_dir, timeout=1800):
     for name, code in files.items():
         (out_dir / "extracted").mkdir(exist_ok=True)
         (out_dir / "extracted" / name).write_text(code)
-    r.update(usecase=uc["id"], sha256=uc["sha256"], max_tokens=uc["max_tokens"],
+    r.update(usecase=uc["id"], sha256=uc["sha256"], max_tokens=max_tokens, request_extra=extra or {},
              extracted_files=len(files), reasoning_chars=len(reasoning))
     (out_dir / "result.json").write_text(json.dumps(r, indent=2))
     return r

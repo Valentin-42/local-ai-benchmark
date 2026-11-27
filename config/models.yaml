@@ -3,6 +3,10 @@
 #
 # size_gb  : size of the GGUF file (used to skip models that don't fit)
 # tags     : select subsets with `--tags` (e.g. `smoke` for a quick local test)
+# usecase_request : optional extra fields for use-case requests (not the speed load test).
+#   Used to keep reasoning models within the use-case token budget: Qwen3 thinking off,
+#   gpt-oss reasoning effort low. Remove it to record their full reasoning instead
+#   (then raise the use-case max_tokens: thinking easily takes > 4k tokens).
 #
 # File URLs were checked against huggingface.co on 2026-10-30.
 
@@ -24,6 +28,7 @@ models:
     file: Qwen3-8B-Q4_K_M.gguf
     size_gb: 5.0
     tags: [small, default]
+    usecase_request: {chat_template_kwargs: {enable_thinking: false}}
 
   - id: gemma3-12b-q4
     repo: ggml-org/gemma-3-12b-it-GGUF
@@ -36,6 +41,7 @@ models:
     file: gpt-oss-20b-MXFP4.gguf
     size_gb: 12.1
     tags: [medium, default]
+    usecase_request: {chat_template_kwargs: {reasoning_effort: low}}
 
   - id: mistral-small-24b-q4
     repo: bartowski/Mistral-Small-24B-Instruct-2501-GGUF
@@ -48,6 +54,7 @@ models:
     file: Qwen3-30B-A3B-Q4_K_M.gguf
     size_gb: 18.6
     tags: [large, default]
+    usecase_request: {chat_template_kwargs: {enable_thinking: false}}
 
   - id: llama3.3-70b-q4
     repo: bartowski/Llama-3.3-70B-Instruct-GGUF

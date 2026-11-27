@@ -16,4 +16,4 @@ prompt: |
   whose first line is `// file: <name>`.
 
   {files}
-max_tokens: 4096
+max_tokens: 8192

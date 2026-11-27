@@ -23,7 +23,7 @@ python3 bench/report.py  ──►  results/SUMMARY.md
 | Metric | Why it matters |
 |---|---|
 | `pp512` / `tg128` tok/s (llama-bench) | Raw prompt-processing and generation speed; comparable with community numbers |
-| TTFT at 1 user | Perceived latency |
+| TTFT at 1 user | Perceived latency (each request has a ~1k-token prompt that is unique, so the server's prompt cache can't hide prompt processing) |
 | Aggregate tok/s at 1/4/8/16 parallel users | What the machine delivers when shared by a team |
 | **Usable users** | Highest concurrency where the median user still gets ≥ 10 tok/s and p95 TTFT ≤ 5 s |
 | **$/1M output tokens** (spot and on-demand) | Live Azure price ÷ throughput — the number to compare with API pricing |
@@ -116,6 +116,14 @@ git push
 Machines live in `config/machines.yaml`, models in `config/models.yaml`. A model is
 skipped automatically if it doesn't fit in VRAM (GPU) or RAM (CPU).
 
+Measurement details:
+- Every llama-server gets one tiny warm-up request before anything is timed (on a T4 the first
+  request costs ~55 s of CUDA kernel compilation). GPU kernels are cached in `.cache/cuda-kernels`
+  for the rest of the run. The warm-up time is recorded as `warmup_s` in `loadtest.json`.
+- The load-test server gets one slot (4k context) per simulated user. If that KV cache doesn't fit,
+  it retries with half the slots and records `server_slots`; higher levels then queue, which shows
+  up as lower per-user speed and higher TTFT. Logs of failed starts are kept as `server-failed-np<N>.log`.
+
 Results layout:
 ```
 results/<machine>/<UTC timestamp>/
@@ -134,7 +142,7 @@ answer is **recorded, not graded**, so you can compare models and hardware after
 
 **Add one**: copy `usecases/c-fix-linked-list/` and edit `usecase.yaml` (`id`, `description`,
 `tags`, `files` = names under `files/` to inline, `prompt` with a `{files}` placeholder,
-optional `max_tokens`, default 4096). Only use-cases whose tags match `usecases.tags`
+optional `max_tokens`, default 4096; reasoning models need room). Only use-cases whose tags match `usecases.tags`
 (default `[default]`, or `--usecase-tags`) run.
 
 **Gating**: a use-case phase runs after a model's load test, only if the speed benchmark
@@ -144,6 +152,12 @@ prompts contain source files. `result.json` gets `usecases_status`: `ok`, `skipp
 `disabled` (`--no-usecases` or `usecases.enabled: false`) or `error: ...`. One failing
 use-case never stops the others. Config lives under `usecases:` in `config/machines.yaml`
 (defaults, overridable per machine, merged key by key).
+
+**Reasoning models**: `usecase_request` in `config/models.yaml` adds fields to use-case requests
+(e.g. `chat_template_kwargs: {enable_thinking: false}` for Qwen3, `{reasoning_effort: low}` for
+gpt-oss), and it is recorded as `request_extra` in each result. `usecases.max_tokens_cap` limits
+`max_tokens` per machine. Note: the same model at temperature 0 can answer differently on CPU and
+GPU (different floating-point paths), so one answer per machine is an example, not a quality score.
 
 **Outputs**: `results/<machine>/<run>/<model>/usecases/<id>/` holds `response.md`,
 `reasoning.md` (only if the model produced reasoning), `result.json` (finish reason

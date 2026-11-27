@@ -25,6 +25,7 @@ from pathlib import Path
 
 import yaml
 
+from loadtest import one_request
 from usecases import load_usecases, run_usecase
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -32,8 +33,12 @@ IMAGE = os.environ.get("LLAMACPP_IMAGE", "ghcr.io/ggml-org/llama.cpp")
 TAG_CPU = os.environ.get("LLAMACPP_TAG_CPU", "server")
 TAG_GPU = os.environ.get("LLAMACPP_TAG_GPU", "server-cuda")
 CTX_PER_SLOT = 4096
-USECASE_DEFAULTS = {"enabled": True, "tags": ["default"], "min_tg_tok_s": 3, "ctx": 32768}
+USECASE_DEFAULTS = {"enabled": True, "tags": ["default"], "min_tg_tok_s": 3, "ctx": 32768,
+                    "max_tokens_cap": None}
 PORT = 8080
+# CUDA compiles its kernels on first use (~55 s on a T4) and caches them in the container,
+# which is thrown away. A host directory keeps the cache across containers of the same run.
+CUDA_CACHE = ROOT / ".cache" / "cuda-kernels"
 
 
 def log(msg):
@@ -61,7 +66,9 @@ def azure_metadata():
 
 
 def azure_prices(sku, region):
-    """Live Linux on-demand + spot hourly price (USD) from the public Retail Prices API."""
+    """Live Linux on-demand + spot hourly price (USD) from the public Retail Prices API.
+    armRegionName is lowercase there, while IMDS may report e.g. 'SwitzerlandNorth'."""
+    region = region.lower()
     flt = (f"serviceName eq 'Virtual Machines' and armSkuName eq '{sku}' "
            f"and armRegionName eq '{region}' and priceType eq 'Consumption'")
     url = "https://prices.azure.com/api/retail/prices?$filter=" + urllib.parse.quote(flt)
@@ -137,7 +144,9 @@ def download(model, models_dir):
 def docker_run(gpu, models_dir, *extra):
     cmd = ["docker", "run", *extra, "-v", f"{models_dir}:/models:ro"]
     if gpu:
-        cmd += ["--gpus", "all"]
+        CUDA_CACHE.mkdir(parents=True, exist_ok=True)
+        cmd += ["--gpus", "all", "-v", f"{CUDA_CACHE}:/cuda-cache",
+                "-e", "CUDA_CACHE_PATH=/cuda-cache", "-e", "CUDA_CACHE_MAXSIZE=4294967296"]
     return cmd
 
 
@@ -151,7 +160,9 @@ def llama_bench(model, gpu, models_dir, image):
 
 
 def start_server(model, gpu, models_dir, image, slots, ctx, name):
-    """Start llama-server in a container and wait until /health answers."""
+    """Start llama-server in a container, wait until /health answers, then send one tiny
+    request so one-off start-up costs (CUDA kernel compilation, first allocations) are
+    never measured as prompt-processing time. Returns the warm-up duration in seconds."""
     subprocess.run(["docker", "rm", "-f", name], capture_output=True)
     cmd = docker_run(gpu, models_dir, "-d", "--name", name, "-p", f"127.0.0.1:{PORT}:{PORT}") + [
         "--entrypoint", "/app/llama-server", image,
@@ -164,12 +175,15 @@ def start_server(model, gpu, models_dir, image, slots, ctx, name):
     while True:
         try:
             urllib.request.urlopen(f"http://127.0.0.1:{PORT}/health", timeout=2)
-            return
+            break
         except Exception:
             running = sh(["docker", "inspect", "-f", "{{.State.Running}}", name], check=False).stdout
             if "true" not in running or time.time() > deadline:
                 raise RuntimeError("llama-server failed to start")
             time.sleep(3)
+    t0 = time.time()
+    one_request(f"http://127.0.0.1:{PORT}/v1/chat/completions", "model", 8, 900, prompt="Say hello.")
+    return round(time.time() - t0, 1)
 
 
 def stop_server(name, out_dir, log="server.log"):
@@ -179,15 +193,33 @@ def stop_server(name, out_dir, log="server.log"):
 
 
 def serve_and_load(model, gpu, models_dir, image, concurrency, out_dir):
+    """One server slot per simulated user. If the KV cache for that many slots doesn't fit
+    (e.g. Gemma 3 12B with 16 x 4k context on a 16 GB T4), retry with half the slots: higher
+    levels then queue, which shows up honestly as lower per-user speed and higher TTFT."""
     slots = max(concurrency)
     name = "bench-server"
+    while True:
+        try:
+            warmup_s = start_server(model, gpu, models_dir, image, slots, slots * CTX_PER_SLOT, name)
+            break
+        except RuntimeError:
+            stop_server(name, out_dir, f"server-failed-np{slots}.log")
+            if slots == 1:
+                raise
+            slots //= 2
+            log(f"  llama-server failed to start, retrying with {slots} slot(s)")
+        except Exception:
+            stop_server(name, out_dir)
+            raise
     try:
-        start_server(model, gpu, models_dir, image, slots, slots * CTX_PER_SLOT, name)
         out = out_dir / "loadtest.json"
         subprocess.run([sys.executable, str(ROOT / "bench" / "loadtest.py"),
                         "--base-url", f"http://127.0.0.1:{PORT}",
                         "--concurrency", *map(str, concurrency), "--out", str(out)], check=True)
-        return json.loads(out.read_text())
+        res = json.loads(out.read_text())
+        res.update(server_slots=slots, ctx_per_slot=CTX_PER_SLOT, warmup_s=warmup_s)
+        out.write_text(json.dumps(res, indent=2))
+        return res
     finally:
         stop_server(name, out_dir)
 
@@ -205,11 +237,13 @@ def run_usecases(model, gpu, models_dir, image, cfg, tags, mdir):
         return f"skipped: no use-case matches tags {tags}"
     name, failed = "bench-usecases", 0
     try:
-        start_server(model, gpu, models_dir, image, 1, cfg["ctx"], name)
+        warmup_s = start_server(model, gpu, models_dir, image, 1, cfg["ctx"], name)
+        log(f"{model['id']}: use-case server warm-up {warmup_s}s")
         for uc in ucs:
             log(f"{model['id']}: use-case {uc['id']}")
             try:
-                r = run_usecase(f"http://127.0.0.1:{PORT}", uc, mdir / "usecases" / uc["id"])
+                r = run_usecase(f"http://127.0.0.1:{PORT}", uc, mdir / "usecases" / uc["id"],
+                                extra=model.get("usecase_request"), max_tokens_cap=cfg.get("max_tokens_cap"))
                 log(f"  {r['finish_reason']}, {r['output_tokens']} tok, {r['total_s']:.0f}s, "
                     f"{r['extracted_files']} file(s) extracted")
             except Exception as e:
